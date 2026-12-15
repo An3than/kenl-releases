@@ -4,8 +4,7 @@
 #   & ([scriptblock]::Create((irm https://kenl.io/install.ps1))) -Version 0.1.0
 #
 # Installs kenl.exe into %LOCALAPPDATA%\kenl\bin, adds that to the user PATH, then runs
-# `kenl setup --release`, which checks WSL2, installs the Linux kenl of the same release into
-# the WSL distro and the microVM runtime there, all from the signed runtime bundle.
+# `kenl setup --release`, which installs the signed native Windows runtime for WHP.
 #
 # Before anything is installed: SHA256SUMS of the release must carry a valid Ed25519 signature
 # by the release key below (checked here, in PowerShell; no OpenSSL needed), kenl.exe must
@@ -23,7 +22,11 @@
 #   -NoModifyPath    KENL_NO_MODIFY_PATH=1  leave the user PATH alone
 #   -Quiet           KENL_QUIET=1        errors and what needs you only
 #   -NoMotion        KENL_ANIMATE=0      no animation
-# With KENL_WINDOWS_BACKEND=krun, `kenl setup` installs the native backend's runtime instead.
+#   -Uninstall       preview CLI removal. Add -Apply to remove it.
+#   -Preview         play the installer and goodbye offline without changing anything
+#   -Details         show individual checks instead of the live scene
+#   -Tour            offer a first-run menu on an interactive terminal
+# With KENL_WINDOWS_BACKEND=wsl, setup installs the Linux CLI and runtime in WSL2 instead.
 #
 # Output (docs/cli-style.md): in a console, pictures and stamps in kenl's colors on stderr, with
 # an activity line while something downloads or is checked. Plain text, no escape codes, when
@@ -32,6 +35,11 @@
 # its code ([char]0x...): the script reads the same as a file (ANSI code page) and through
 # `irm | iex`.
 param(
+    [switch]$Uninstall,
+    [switch]$Preview,
+    [switch]$Details,
+    [switch]$Tour,
+    [switch]$Apply,
     [string]$Version = $env:KENL_VERSION,
     [string]$Channel = $env:KENL_CHANNEL,
     [string]$Base = $(if ($env:KENL_DOWNLOAD_BASE) { $env:KENL_DOWNLOAD_BASE } else { $env:KENL_RELEASES_URL }),
@@ -54,7 +62,7 @@ MCowBQYDK2VwAyEADJrHV++ckrXzC12cQsbPpLe1+EetPzh5fHJNtYnY63g=
 -----END PUBLIC KEY-----'
 
 function Install-Kenl {
-    param([string]$Version, [string]$Channel, [string]$Base, [string]$InstallDir, [bool]$NoRuntime, [bool]$NoModifyPath, [bool]$Quiet, [bool]$NoMotion)
+    param([string]$Version, [string]$Channel, [string]$Base, [string]$InstallDir, [bool]$NoRuntime, [bool]$NoModifyPath, [bool]$Quiet, [bool]$NoMotion, [bool]$Uninstall, [bool]$Apply)
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is slow with the progress bar
 
@@ -107,6 +115,13 @@ function Install-Kenl {
     # its stamp, the facts after it (under it when too wide). $facts: key, value, key, value.
     function Step([string]$head, [string]$stamp = '', [string]$tone = 'good', [string[]]$facts = @()) {
         if ($Quiet) { return }
+        if ($scene.live) {
+            $scene.seal = "$dot  $stamp"
+            $scene.activity = $head.Substring(0, [Math]::Min(30, $head.Length))
+            $scene.meter = ''
+            Show-Frame
+            return
+        }
         if ($plain) {
             Out-Line "kenl: $head"
             for ($i = 0; $i + 1 -lt $facts.Count; $i += 2) { Fact $facts[$i] $facts[$i + 1] }
@@ -134,6 +149,12 @@ function Install-Kenl {
     # An error: printed here, then thrown (marked, so it is not printed twice).
     function Fail([string]$head, [string[]]$lines) {
         Clear-Busy
+        if ($scene.live) {
+            $scene.live = $false
+            Out-Line "  ${ERRC}Installation stopped$RS  $DIM$($scene.track)$RS"
+            if ($head -match 'download') { Out-Line '  Check your connection and retry the installer.' }
+            if ($head -match 'signature|signed|match') { Out-Line '  Check the release source before retrying.' }
+        }
         if ($plain) { $text = "kenl: error: $head" } else { $text = "${SPK}kenl:$RS ${ERRC}error:$RS $BO$head$RS" }
         foreach ($l in $lines) { $text += "`n        $l" }
         Out-Line $text
@@ -145,6 +166,7 @@ function Install-Kenl {
     # Nothing is installed by then.
     function Refuse([string]$head, [string[]]$lines) {
         Clear-Busy
+        $scene.painted = $false
         if ($art -and $cols -ge 64) { Out-Line ''; Show-Picture $PicRefused; Out-Line '' }
         elseif (-not $plain -and -not $Quiet) { Out-Line ''; Out-Line ('  ' + (Get-Stamp 'bad' 'R E F U S E D')) }
         Fail $head ($lines + @("${BO}nothing installed$RS"))
@@ -184,6 +206,7 @@ function Install-Kenl {
             $lim = $W
             if ($s -and $col -gt 0) { $lim = $col }
             if ($clip -gt 0 -and $lim -gt $clip) { $lim = $clip }
+            if ($scene.live -and $clip -eq 31) { [void]$sb.Append("`r$E[2K") }
             [void]$sb.Append('  ')
             $cur = ''
             for ($x = 0; $x -lt $lim; $x++) {
@@ -207,21 +230,151 @@ function Install-Kenl {
         [Console]::Error.Write($sb.ToString())
     }
 
+    # Only these eight rows belong to the installer. Release them before
+    # printing a PATH hint, reporting a failure or handing off to kenl setup.
+    $scene = @{ live = $false; painted = $false; tick = 0; seal = ''; track = '' }
+    function Start-Scene([string]$platform) {
+        if (-not $motion -or -not $art -or $Details -or $cols -lt 70) { return }
+        try { if ([Console]::WindowHeight -lt 10) { return } } catch { return }
+        $scene.live = $true
+        $scene.platform = $platform
+    }
+    function Show-Frame {
+        $tick = $scene.tick
+        $bounce = $tick % 12
+        if ($bounce -gt 6) { $bounce = 12 - $bounce }
+        $pic = "@ 0 14`nkkkSSSSSSSSSSSSSSSSSSSSSSSkkk`n..............................`n"
+        $x = 2 + $bounce
+        $y = 7 - ($tick % 2)
+        $eyesOnly = $false
+        switch ($scene.pose) {
+            'wake' {
+                if ($tick -lt 2) { $pic += "@ 6 9`nW..W`n"; $eyesOnly = $true }
+            }
+            { $_ -in 'fetch','check' } {
+                $box = 19 - $bounce
+                if ($_ -eq 'check') {
+                    $box = 13
+                    $pic += "@ 15 $(1 + [Math]::Floor($bounce / 2))`n.GGG.`nG...G`nG...G`n.GGG.`n....G`n"
+                }
+                $pic += "@ $box 7`nYYYYYYY`nOCCYCCO`nOCCYCCO`nOCCCCCO`nOCCCCCO`nOOOOOOO`n"
+                $x = 4
+            }
+            { $_ -in 'build','roof','home' } {
+                $pic += "@ 12 7`n" + ("GLLLG.....GLLLG`n" * 6) + "BBBBBBBBBBBBBBB`n"
+                if ($_ -ne 'build' -or $tick -ge 2) {
+                    $pic += "@ 10 3`n.......YYYYY.......`n.....YYYYYYYYY.....`n...YYYYYYYYYYYYY...`n.OOOOOOOOOOOOOOOOO.`n"
+                }
+                $x = 1 + $bounce
+                if ($_ -eq 'home') {
+                    $x = [Math]::Min(16, 2 + $tick * 4)
+                    $y = @(7,5,3,5,7,7)[[Math]::Min(5, $tick)]
+                    if ($tick -ge 4) { $pic += "@ 22 0`nSggggg`nSggg`nS`n" }
+                }
+            }
+            { $_ -in 'pack','bye' } {
+                $x = 4
+                if ($_ -eq 'bye') { $x += $tick * 4 }
+                $pic += "@ $($x - 3) 9`nYYCYY`nOYCYO`nOYYYO`nOOOOO`n"
+                $pic += "@ $($x + 7) $(5 + $tick % 2)`n..R`n.R.`nR..`n"
+            }
+        }
+        if (-not $eyesOnly) {
+            $eyes = 'RWWRWWR'
+            if ($tick % 19 -eq 9) { $eyes = 'RDDRDDR' }
+            elseif (($tick % 19) -in 10,11,12) { $eyes = 'RRWWRWW' }
+            $pic += "@ $x $y`n.RRRRR.`nRRRRRRR`n$eyes`nRRRRRRR`nDDDDDDD`n.D...D."
+        }
+        if ($scene.pose -eq 'home' -and $tick -ge 5) {
+            $pic += "`n@ 16 7`nGGGGGGG`nG.....G`nG.....G`nG.....G`nG.....G`nGGGGGGG"
+        }
+        $detail = if ($scene.activity) { $scene.activity } else { "$DIM$($scene.aside)$RS" }
+        $meter = $scene.meter
+        if ($Preview -and $scene.pose -eq 'fetch') { $meter = "$($tick * 2) / 50 MB" }
+        $side = @("${SPK}kenl$RS  $DIM$($scene.platform)$RS", "$CMDC$($scene.track)$RS", '',
+            "$BO$($scene.caption)$RS", $detail, "$DIM$meter$RS",
+            "$OKC$($scene.seal)$RS", "$CMDC$($scene.upNext)$RS")
+        if ($scene.painted) { [Console]::Error.Write("`r$E[8A") }
+        Show-Picture $pic 33 $side 31
+        $scene.painted = $true
+    }
+    function Complete-Beat([int]$frames = 7) {
+        if (-not $scene.live -or -not $scene.painted) { return }
+        while ($scene.tick + 1 -lt $frames) {
+            Start-Sleep -Milliseconds 100
+            $scene.tick++
+            Show-Frame
+        }
+    }
+    function Set-Scene([string]$pose, [string]$caption, [string]$aside, [string]$track, [string]$upNext = '') {
+        Complete-Beat
+        $scene.pose = $pose
+        $scene.caption = $caption
+        $scene.aside = $aside
+        $scene.track = $track
+        $scene.upNext = if ($upNext) { "Next  $upNext" } else { '' }
+        $scene.tick = 0
+        $scene.activity = ''
+        $scene.meter = ''
+        Show-Frame
+    }
+    function Show-Tour {
+        if (-not $Tour -or $Quiet -or -not $tty -or [Console]::IsInputRedirected) { return }
+        Out-Line "  ${SPK}What's next?$RS  [1] Check this host   [2] Explore commands   [Enter] Finish"
+        switch ([Console]::ReadLine()) {
+            '1' { & $dest doctor }
+            '2' { & $dest --help }
+        }
+    }
+
     # ---- the activity line ------------------------------------------------------------------
-    # The agent as the spinner: walk (along a track while something downloads), look (in its
-    # box, eyes on the paperwork while something is checked).
+    # One segment per stage. Only a successful handoff fills a segment.
+    function Get-Track([int]$number, [string]$title) {
+        $total = if ($NoRuntime -or $missingRuntime) { 3 } else { 4 }
+        $segments = for ($i = 1; $i -le $total; $i++) {
+            if ($i -lt $number) { '##' } elseif ($i -eq $number) { '>>' } else { '--' }
+        }
+        return "$([Math]::Min($number,$total))/$total  [$($segments -join ' ')]  $title"
+    }
+    function Show-Phase([int]$number) {
+        if ($plain -or $Quiet) { return }
+        $titles = @('Release', 'Download', 'Install')
+        if (-not $NoRuntime -and -not $missingRuntime) { $titles += 'Runtime' }
+        if ($scene.live) {
+            $track = Get-Track $number $titles[$number - 1]
+            $afterInstall = if ($titles.Count -eq 4) { 'Set up the runtime' } else { 'Finish CLI setup' }
+            switch ($number) {
+                1 { Set-Scene wake 'Finding a signed release' "Who's there?" $track 'Download the CLI' }
+                2 { Set-Scene fetch 'Downloading the CLI' 'Handle with paws.' $track 'Verify the CLI' }
+                3 { Set-Scene build 'Installing kenl' 'A little room to run.' $track $afterInstall }
+                4 { Set-Scene roof 'Setting up the runtime' 'Putting the roof on.' $track 'Finish setup' }
+            }
+            return
+        }
+        $trail = ''
+        for ($i = 1; $cols -ge 36 -and $i -le $titles.Count; $i++) {
+            if ($i -lt $number) { $trail += "${OKC}++$RS " }
+            elseif ($i -gt $number) { $trail += "${DIM}..$RS " }
+            elseif ($art) { $trail += "$(Get-Fg 255 255 255)$(Get-Bg 216 38 28)oo$RS " }
+            else { $trail += "${SPK}>>$RS " }
+        }
+        Out-Line "  $trail$SPK$number/$($titles.Count)$RS  $BO$($titles[$number - 1])$RS"
+    }
     function Get-Sprite([string]$kind, [int]$n) {
-        if (-not $color) {
+        if (-not $art) {
             if ($rich) { return [string]([char[]](0x280B, 0x2819, 0x2839, 0x2838, 0x283C, 0x2834, 0x2826, 0x2827, 0x2807, 0x280F))[$n % 10] + ' ' }
             return ('|', '/', '-', '\')[$n % 4] + ' '
         }
         $eye = [string][char]0x2022; $e1 = $eye + $eye; $eu = [string][char]0xB0 + [char]0xB0; $es = [string][char]0x2500 + [char]0x2500
         $d = [string][char]0xB7
+        if (-not $blocks) { $e1 = 'oo'; $eu = '^^'; $es = '--'; $d = '.' }
         $body = (Get-Fg 255 255 255) + (Get-Bg 216 38 28)
         $glass = Get-Bg 181 220 246
         if ($kind -eq 'walk') {
             $p = $n % 12; if ($p -gt 6) { $p = 12 - $p }
-            $s = $DIM; $i = 0
+            # Pick up the dots on the way out and lay them back down on the return.
+            if ($p -eq 6) { $e1 = $eu }
+            $s = $DIM + (' ' * $p); $i = $p
             while ($i -lt 8) {
                 if ($i -eq $p) { $s += "$RS$body$e1$RS$DIM"; $i += 2 } else { $s += $d; $i++ }
             }
@@ -250,6 +403,18 @@ function Install-Kenl {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             while (-not $h.AsyncWaitHandle.WaitOne(100)) {
                 $n++
+                if ($scene.live) {
+                    $scene.tick++
+                    $scene.activity = $label.Substring(0, [Math]::Min(30, $label.Length))
+                    $scene.meter = "$([Math]::Floor($sw.Elapsed.TotalSeconds))s"
+                    if ($watch -and (Test-Path -LiteralPath $watch)) {
+                        $kb = [Math]::Floor((Get-Item -LiteralPath $watch).Length / 1000)
+                        $scene.meter = "$kb KB"
+                        if ($sw.Elapsed.TotalSeconds -ge 1) { $scene.meter += "  $([Math]::Floor($kb / $sw.Elapsed.TotalSeconds)) KB/s" }
+                    }
+                    Show-Frame
+                    continue
+                }
                 if (-not $motion -or $n -lt 3) { continue }
                 if (-not $busy.cursor -and $color) { [Console]::Error.Write("$E[?25l") }
                 $busy.cursor = $true
@@ -351,12 +516,80 @@ X.............................X
 XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 '@
 
+    $missingRuntime = $false
+    if ($Preview) {
+        Start-Scene 'PREVIEW'
+        if (-not $scene.live) {
+            Say 'Preview needs animation, color and a terminal at least 70 x 10. No changes made.'
+            return
+        }
+        $NoRuntime = $false
+        Show-Phase 1
+        Complete-Beat 12
+        Step 'signed release' 'SEALED'
+        Show-Phase 2
+        Complete-Beat 26
+        Set-Scene check 'Checking the CLI checksum' 'Trust, but verify.' (Get-Track 2 'Verify') 'Install the CLI'
+        Complete-Beat 8
+        Step 'verified' 'SNIFF TEST OK'
+        Show-Phase 3
+        Complete-Beat 9
+        Step 'installed' 'MOVED IN'
+        Show-Phase 4
+        Complete-Beat 10
+        $scene.seal = 'KENNEL BUILT'
+        Set-Scene home 'Welcome home.' '' (Get-Track 5 'Done') 'kenl doctor'
+        Complete-Beat 15
+        $scene.seal = ''
+        Set-Scene pack 'Packing the CLI' 'Keeping your data.' 'UNINSTALL'
+        Set-Scene bye 'CLI removed' 'See you around.' 'UNINSTALL'
+        Complete-Beat 9
+        Say 'Preview complete. No changes made.'
+        return
+    }
+    $defaultDir = Join-Path $env:LOCALAPPDATA 'kenl\bin'
+    if (-not $InstallDir) { $InstallDir = $defaultDir }
+    if ($Uninstall) {
+        $dest = Join-Path $InstallDir 'kenl.exe'
+        if (-not (Test-Path -LiteralPath $dest)) { Say "already absent: $dest"; return }
+        $file = Get-Item -Force -LiteralPath $dest
+        if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Fail "expected a regular file: $dest"
+        }
+        # A shared bin directory may be needed by other tools.
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $dropPath = -not $NoModifyPath -and $InstallDir -eq $defaultDir -and
+            ($userPath -split ';') -contains $InstallDir -and
+            @(Get-ChildItem -Force -LiteralPath $InstallDir).Count -eq 1
+        if (-not $Apply) {
+            Out-Line "  Preview  remove $($file.FullName)"
+            if ($dropPath) { Out-Line "           remove $InstallDir from user PATH" }
+            Out-Line '  Review kenl session ls first. Repeat with -Uninstall -Apply to remove the CLI.'
+        } else {
+            Start-Scene 'uninstall'
+            if ($scene.live) { Set-Scene pack 'Packing the CLI' 'Keeping your data.' '' }
+            [IO.File]::Delete($file.FullName)
+            if ($scene.live) {
+                Set-Scene bye 'CLI removed' 'See you around.' ''
+                Complete-Beat 9
+                $scene.live = $false
+            }
+            Step 'removed kenl' 'MOVED OUT' 'good' @('from', (Get-Tilde $InstallDir))
+            if ($dropPath) {
+                [Environment]::SetEnvironmentVariable('Path', ((($userPath -split ';') -ne $InstallDir) -join ';'), 'User')
+                $env:Path = (($env:Path -split ';') -ne $InstallDir) -join ';'
+                Fact 'PATH' 'removed from user PATH'
+            }
+        }
+        Say 'Keeping the runtime, sessions, configuration and credentials.'
+        return
+    }
+    if ($Apply) { Fail '-Apply requires -Uninstall' }
     if (-not $Base) { $Base = $DefaultBase }
     $Base = $Base.TrimEnd('/')
     function Get-HostOf([string]$u) { ([Uri]$u).Authority }
     function Test-Loopback([string]$u) { $u -match '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)' }
     if (-not $Base.StartsWith('https://') -and -not (Test-Loopback $Base)) { Fail 'the download base must be https://' @("base      $Base") }
-    if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'kenl\bin' }
     if ($Version) { $Version = $Version.TrimStart('v') }
     if ($Version -and $Version -notmatch '^[0-9A-Za-z.+-]+$') { Fail "bad version: $Version" }
     # The channel's pointer file names its newest version (docs/release.md, "Channels"). kenl
@@ -379,7 +612,8 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
     New-Item -ItemType Directory $tmp | Out-Null
     try {
         # The opening: the agent beside its kennel, the lid up.
-        if (-not $Quiet -and -not $plain) {
+        Start-Scene 'windows-x86_64'
+        if (-not $scene.live -and -not $Quiet -and -not $plain) {
             $tag = 'keep your agent off the furniture.'
             $sub = "kenl installer $mid windows-x86_64"
             if ($art -and $cols -ge 75) {
@@ -394,6 +628,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
             }
         }
 
+        Show-Phase 1
         # Invoke-WebRequest saves without a Mark of the Web: no SmartScreen prompt for kenl.exe.
         # It runs on another thread so the activity line can move; the same call either way.
         $download = @'
@@ -476,10 +711,14 @@ try {
         }
 
         # 2. kenl.exe, its checksum and its version.
+        $platform = if ($env:KENL_WINDOWS_BACKEND -ceq 'wsl') { 'linux-x86_64' } else { 'windows-x86_64' }
+        $missingRuntime = -not $listed.ContainsKey("kenl-runtime-$Version-$platform.tar")
+        Show-Phase 2
         $bin = "kenl-$Version-windows-x86_64.exe"
         if (-not $listed.ContainsKey($bin)) { Fail "release $Version has no kenl for windows-x86_64" }
         $exe = Join-Path $tmp 'kenl.exe'
         Get-Required "$rel/$bin" $exe "fetching kenl $Version" $exe
+        if ($scene.live) { Set-Scene check 'Checking the CLI checksum' 'Trust, but verify.' (Get-Track 2 'Verify') 'Install the CLI' }
         $got = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
         if ($got -ne $listed[$bin]) { Refuse "$bin doesn't match SHA256SUMS" @("expected  $(Get-Short $listed[$bin])", "got       $(Get-Short $got)") }
         $size = (Get-Item -LiteralPath $exe).Length
@@ -491,6 +730,7 @@ try {
         Step 'asked its name' 'NAME CHECKS OUT' 'good' @('says', "kenl $Version")
 
         # 3. Install.
+        Show-Phase 3
         New-Item -ItemType Directory -Force $InstallDir | Out-Null
         $dest = Join-Path $InstallDir 'kenl.exe'
         if ((Test-Path $dest) -and ((Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower() -eq $got)) {
@@ -514,6 +754,8 @@ try {
             Step "installed kenl $Version" 'MOVED IN' 'good' @('in', (Get-Tilde $InstallDir))
         }
 
+        Complete-Beat
+        $scene.painted = $false
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (-not $userPath) { $userPath = '' }
         $onPath = ($userPath -split ';') -contains $InstallDir
@@ -526,14 +768,17 @@ try {
         }
 
         # 4. The runtime: kenl setup verifies the bundle again and installs it.
-        $platform = if ($env:KENL_WINDOWS_BACKEND -eq 'krun') { 'windows-x86_64' } else { 'linux-x86_64' }
+        $built = $false
         $first = 'kenl doctor'
         if ($NoRuntime) {
             $first = 'kenl setup'
-        } elseif (-not $listed.ContainsKey("kenl-runtime-$Version-$platform.tar")) {
+        } elseif ($missingRuntime) {
             Say "release $Version has no microVM runtime for $platform"
         } else {
+            Show-Phase 4
             Step 'kenl setup' 'BUILDING THE KENNEL' 'info'
+            Complete-Beat
+            $scene.painted = $false
             $saved = $env:KENL_RELEASES_URL; $savedChannel = $env:KENL_CHANNEL
             $savedQ = $env:KENL_QUIET
             $savedA = $env:KENL_ANIMATE
@@ -542,19 +787,34 @@ try {
             if ($NoMotion) { $env:KENL_ANIMATE = '0' }
             try { & $dest setup --release --yes; $code = $LASTEXITCODE } finally { $env:KENL_RELEASES_URL = $saved; $env:KENL_QUIET = $savedQ; $env:KENL_ANIMATE = $savedA; $env:KENL_CHANNEL = $savedChannel }
             if ($code -ne 0) { Fail "kenl is installed; the microVM runtime isn't" @("$arrow kenl setup", "$arrow kenl doctor") }
+            $built = $true
         }
-        $gone = 'docs/install.md#uninstall'
+        $gone = '& ([scriptblock]::Create((irm https://kenl.io/install.ps1))) -Uninstall'
+        if ($PSCommandPath) { $gone = "& '$($PSCommandPath.Replace("'", "''"))' -Uninstall" }
+        if ($InstallDir -ne $defaultDir) { $gone += " -InstallDir '$($InstallDir.Replace("'", "''"))'" }
+        if ($scene.live) {
+            $scene.seal = if ($built) { 'KENNEL BUILT' } else { 'CLI INSTALLED' }
+            Set-Scene home 'Welcome home.' '' (Get-Track 5 'Done') $first
+            Complete-Beat
+            $scene.live = $false
+            Fact 'home' (Get-Tilde $dest)
+            Fact 'uninstall' $gone
+            Show-Tour
+            return
+        }
         if ($art -and $cols -ge 74 -and -not $Quiet) {
             Out-Line ''
             Show-Picture $PicHome 29 @('', (Get-Stamp 'good' 'KENNEL BUILT'), "${DIM}kenl $Version $mid windows-x86_64$RS", '',
                 "${DIM}home$RS  $(Get-Tilde $dest)", '', "$CMDC$arrow $first$RS", "$CMDC$arrow kenl claude$RS")
             Out-Line "  ${DIM}uninstall$RS  $gone"
+            Show-Tour
             return
         }
         if (-not $plain -and -not $Quiet) { Out-Line ''; Out-Line ('  ' + (Get-Stamp 'good' 'KENNEL BUILT') + "  kenl $Version") }
         Next $first
         if ($first -ne 'kenl doctor') { Next 'kenl doctor' }
         Fact 'uninstall' $gone
+        Show-Tour
     } finally {
         Clear-Busy
         [Net.ServicePointManager]::SecurityProtocol = $tls
@@ -658,7 +918,7 @@ function Test-Ed25519 {
 }
 
 try {
-    Install-Kenl -Version $Version -Channel $Channel -Base $Base -InstallDir $InstallDir -NoRuntime ([bool]$NoRuntime) -NoModifyPath ([bool]$NoModifyPath) -Quiet ([bool]$Quiet) -NoMotion ([bool]$NoMotion)
+    Install-Kenl -Version $Version -Channel $Channel -Base $Base -InstallDir $InstallDir -NoRuntime ([bool]$NoRuntime) -NoModifyPath ([bool]$NoModifyPath) -Quiet ([bool]$Quiet) -NoMotion ([bool]$NoMotion) -Uninstall $Uninstall -Apply $Apply
 } catch {
     # Errors kenl raised are printed where they happen; anything else is printed here.
     if (-not $_.Exception.Data['kenl']) {

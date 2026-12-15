@@ -29,6 +29,7 @@
 #                   the commands to install it are printed)
 #   --quiet         errors and what needs you only (KENL_QUIET=1)
 #   --no-motion     no animation (KENL_ANIMATE=0)
+#   --uninstall     preview CLI removal. Add --apply to remove it.
 #
 # Output (docs/cli-style.md): on a terminal, pictures and stamps in kenl's colors on stderr,
 # with an activity line while something downloads or is checked. Plain text, no escape codes,
@@ -148,6 +149,13 @@ next() { [ "$quiet" = 1 ] || out "        $CMDC$arrow $*$R"; }
 # On a terminal: one line, the head, its stamp, the facts after it (under it when too wide).
 step() {
   [ "$quiet" = 1 ] && return 0
+  if [ "$live" = 1 ]; then
+    seal="$dot  $2"
+    activity=$(printf '%.30s' "$1")
+    meter=""
+    scene_frame
+    return 0
+  fi
   head=$1; st=${2:-}; tone=${3:-good}
   if [ $# -ge 3 ]; then shift 3; else shift $#; fi
   if [ "$plain" = 1 ]; then
@@ -180,6 +188,14 @@ step() {
 # die HEAD [DETAIL]...: an error; exit 1.
 die() {
   spin_clear
+  if [ "${live:-0}" = 1 ]; then
+    live=0
+    out "  ${ERRC}Installation stopped$R  $DIM$track$R"
+    case "$1" in
+      *download*) out "  Check your connection and retry the installer." ;;
+      *signature*|*signed*|*match*) out "  Check the release source before retrying." ;;
+    esac
+  fi
   if [ "$plain" = 1 ]; then printf 'kenl: error: %s\n' "$1" >&2
   else out "${SPK}kenl:$R ${ERRC}error:$R $B$1$R"
   fi
@@ -213,7 +229,7 @@ refuse() {
 # draw PICTURE [COL SIDE [CLIP]]: SIDE is text beside the picture, one line per character row,
 # from column COL on; CLIP cuts the picture at that column.
 draw() {
-  "$1" | DEPTH=$depth GLYPHS=$uni ART_COL=${2:-0} ART_SIDE=${3:-} ART_CLIP=${4:-0} awk '
+  "$1" | ART_LIVE=${live:-0} DEPTH=$depth GLYPHS=$uni ART_COL=${2:-0} ART_SIDE=${3:-} ART_CLIP=${4:-0} awk '
     BEGIN {
       split("R 216;38;28 160 1|D 168;29;21 124 1|G 181;220;246 153 14|L 230;243;252 195 15|W 255;255;255 231 15|K 22;21;20 233 0|Y 242;177;9 214 11|B 31;79;209 26 4|b 26;63;170 25 4|C 247;240;225 230 15|g 79;209;139 78 10|X 236;59;36 202 9|P 255;143;177 211 13|O 255;106;19 208 3|k 59;57;54 237 8|S 55;163;236 75 12", e, "|")
       for (i in e) { split(e[i], f, " "); rgb[f[1]] = f[2]; c256[f[1]] = f[3]; c16[f[1]] = f[4] }
@@ -240,6 +256,7 @@ draw() {
         y = row * 2; s = side[row + 1]; lim = (s != "" && col > 0) ? col : W
         if (clip > 0 && lim > clip) lim = clip
         line = "  "; cur = ""
+        if (ENVIRON["ART_LIVE"] == 1) line = "\r\033[2K" line
         for (x = 0; x < lim; x++) {
           t = ((y, x) in px) ? px[y, x] : ""; b = ((y + 1, x) in px) ? px[y + 1, x] : ""
           if (ascii) { c = (t != "") ? t : b; want = (c == "") ? "0" : "0;" sgr(c, 1); ch = " " }
@@ -402,7 +419,7 @@ opening() {
 # The agent as the spinner: frame N of style KIND (walk: along a track while something
 # downloads; look: in its box, eyes on the paperwork while something is checked).
 sprite() {
-  if [ "$color" = 0 ]; then
+  if [ "$art" = 0 ]; then
     if [ "$uni" = 1 ]; then
       case $(($2 % 10)) in
         0) printf '⠋ ' ;; 1) printf '⠙ ' ;; 2) printf '⠹ ' ;; 3) printf '⠸ ' ;; 4) printf '⠼ ' ;;
@@ -419,9 +436,12 @@ sprite() {
   case "$1" in
     walk)
       p=$(($2 % 12)); [ "$p" -gt 6 ] && p=$((12 - p))
+      # Pick up the dots on the way out and lay them back down on the return.
+      [ "$p" != 6 ] || e1=$eu
       i=0; s="$DIM"
       while [ $i -lt 8 ]; do
-        if [ $i -eq "$p" ]; then s="$s$R$body$e1$R$DIM"; i=$((i + 2))
+        if [ $i -lt "$p" ]; then s="$s "; i=$((i + 1))
+        elif [ $i -eq "$p" ]; then s="$s$R$body$e1$R$DIM"; i=$((i + 2))
         else s="$s$d"; i=$((i + 1))
         fi
       done
@@ -446,7 +466,18 @@ spin() {
   [ "$motion" = 1 ] || return 0
   n=0 t0=$(date +%s)
   while [ ! -s "$4" ] && kill -0 "$3" 2>/dev/null; do
-    if [ "$n" -ge 3 ]; then
+    if [ "$live" = 1 ]; then
+      tick=$((tick + 1))
+      activity=$(printf '%.30s' "$2")
+      s=$(($(date +%s) - t0))
+      meter="${s}s"
+      if [ -n "${5:-}" ] && [ -f "$5" ]; then
+        kb=$(($(wc -c < "$5") / 1000))
+        meter="$kb KB"
+        if [ "$s" -gt 0 ]; then meter="$meter  $((kb / s)) KB/s"; fi
+      fi
+      scene_frame
+    elif [ "$n" -ge 3 ]; then
       if [ "$cursor" = 0 ] && [ "$color" = 1 ]; then printf '%s[?25l' "$E" >&2; fi
       cursor=1
       extra=""
@@ -699,6 +730,7 @@ download_checked() {
   fetch_label="fetching ${3:-$1}" fetch_watch="$2"
   get "$rel/$1" "$2"
   fetch_label="" fetch_watch=""
+  if [ "$live" = 1 ]; then scene_check; fi
   got=$(sha256_of "$2")
   [ "$got" = "$want" ] || refuse "$1 doesn't match SHA256SUMS" "expected  $(short "$want")" "got       $(short "$got")"
   step "downloaded ${3:-$1}" "SNIFF TEST OK" good sha256 "ok $(printf '%s' "$got" | cut -c1-12)" size "$(size_of "$2")"
@@ -717,6 +749,151 @@ install_file() {
   step "installed $2 $version" "MOVED IN" good in "$(tilde "$dir")"
 }
 
+# One eight-row canvas. Only the renderer owns these lines. No alternate
+# screen or hidden cursor. A failed operation never waits for a transition.
+scene_pixels() {
+  printf '@ 0 15\n..............................\n'
+  printf '@ 0 14\nkkkSSSSSSSSSSSSSSSSSSSSSSSkkk\n'
+  case "$pose" in
+    wake)
+      if [ "$tick" -lt 2 ]; then printf '@ 6 9\nW..W\n'; return; fi
+      ax=$((2 + bounce)) ;;
+    fetch|check)
+      box=$((19 - bounce))
+      [ "$pose" = fetch ] || box=13
+      printf '@ %s 7\nYYYYYYY\nOCCYCCO\nOCCYCCO\nOCCCCCO\nOCCCCCO\nOOOOOOO\n' "$box"
+      ax=4
+      if [ "$pose" = check ]; then
+        printf '@ 15 %s\n.GGG.\nG...G\nG...G\n.GGG.\n....G\n' "$((1 + bounce / 2))"
+      fi ;;
+    build|roof|home)
+      printf '@ 12 7\nGLLLG.....GLLLG\nGLLLG.....GLLLG\nGLLLG.....GLLLG\nGLLLG.....GLLLG\nGLLLG.....GLLLG\nGLLLG.....GLLLG\nBBBBBBBBBBBBBBB\n'
+      if [ "$pose" != build ] || [ "$tick" -ge 2 ]; then
+        printf '@ 10 3\n.......YYYYY.......\n.....YYYYYYYYY.....\n...YYYYYYYYYYYYY...\n.OOOOOOOOOOOOOOOOO.\n'
+      fi
+      ax=$((1 + bounce))
+      if [ "$pose" = home ]; then
+        ax=$((2 + tick * 4)); [ "$ax" -lt 16 ] || ax=16
+        if [ "$tick" -ge 4 ]; then printf '@ 22 0\nSggggg\nSggg\nS\n'; fi
+      fi ;;
+    pack|bye)
+      ax=4
+      if [ "$pose" = bye ]; then ax=$((4 + tick * 4)); fi
+      printf '@ %s 9\nYYCYY\nOYCYO\nOYYYO\nOOOOO\n' "$((ax - 3))"
+      printf '@ %s %s\n..R\n.R.\nR..\n' "$((ax + 7))" "$((5 + tick % 2))" ;;
+  esac
+  eyes=RWWRWWR
+  case $((tick % 19)) in 9) eyes=RDDRDDR;; 10|11|12) eyes=RRWWRWW ;; esac
+  ay=$((7 - tick % 2))
+  if [ "$pose" = home ]; then
+    case "$tick" in 1|3) ay=5 ;; 2) ay=3 ;; *) ay=7 ;; esac
+  fi
+  printf '@ %s %s\n.RRRRR.\nRRRRRRR\n%s\nRRRRRRR\nDDDDDDD\n.D...D.\n' "$ax" "$ay" "$eyes"
+  if [ "$pose" = home ] && [ "$tick" -ge 5 ]; then
+    printf '@ 16 7\nGGGGGGG\nG.....G\nG.....G\nG.....G\nG.....G\nGGGGGGG\n'
+  fi
+}
+
+scene_frame() {
+  bounce=$((tick % 12))
+  if [ "$bounce" -gt 6 ]; then bounce=$((12 - bounce)); fi
+  if [ "$painted" = 1 ]; then printf '\r%s[8A' "$E" >&2; fi
+  if [ "$preview" = 1 ] && [ "$pose" = fetch ]; then meter="$((tick * 2)) / 50 MB"; fi
+  draw scene_pixels 33 "$(printf '%s\n%s\n\n%s\n%s\n%s\n%s\n%s' \
+    "$SPK$brand$R  $DIM$platform$R" "$CMDC$track$R" "$B$caption$R" \
+    "${activity:-$DIM$aside$R}" "$DIM$meter$R" "$OKC$seal$R" "$CMDC$up_next$R")" 31
+  painted=1
+}
+
+# Ticks spent doing real work count toward the minimum. Slow work loops
+# without accumulating any debt. The last pose stays on screen.
+scene_hold() {
+  while [ "$((tick + 1))" -lt "$1" ]; do
+    sleep 0.10
+    tick=$((tick + 1))
+    scene_frame
+  done
+}
+scene() {
+  [ "$live" = 1 ] || return 0
+  if [ "$painted" = 1 ]; then scene_hold 7; fi
+  pose=$1 tick=0 caption=$2 aside=$3 activity="" meter="" track="${4:-$track}"
+  up_next=${5:+Next  $5}
+  scene_frame
+}
+scene_check() {
+  scene check "Checking the CLI checksum" "Trust, but verify." "$(scene_track 2 Verify)" "Install the CLI"
+}
+scene_start() {
+  live=0 painted=0 tick=0 seal="" track="" brand=kenl platform="$1"
+  [ "$art" = 1 ] && [ "$motion" = 1 ] && [ "$cols" -ge 70 ] &&
+    [ "$fleet" = 0 ] && [ "$details" = 0 ] || return 0
+  height=$(stty size 0<&2 2>/dev/null | awk '{print $1}')
+  [ "${height:-0}" -ge 10 ] || return 0
+  live=1
+}
+scene_end() {
+  if [ "$live" = 1 ]; then scene_hold "$1"; fi
+  live=0 painted=0
+}
+
+tour() {
+  [ "$guide" = 1 ] && [ "$quiet" = 0 ] && [ -t 0 ] && [ -t 2 ] || return 0
+  out "  ${SPK}What's next?$R  [1] Check this host   [2] Explore commands   [Enter] Finish"
+  IFS= read -r answer || return 0
+  case "$answer" in
+    1) "$dir/kenl" doctor || say "Run kenl doctor again after making repairs." ;;
+    2) "$dir/kenl" --help ;;
+  esac
+}
+
+# A segment represents a stage, never a guess at download percentage.
+scene_track() {
+  total=$((3 + runtime))
+  part=1 segments=""
+  while [ "$part" -le "$total" ]; do
+    if [ "$part" -lt "$1" ]; then cell="##"
+    elif [ "$part" = "$1" ]; then cell=">>"
+    else cell="--"
+    fi
+    segments="${segments:+$segments }$cell"
+    part=$((part + 1))
+  done
+  printf '%s/%s  [%s]  %s' "$(($1 > total ? total : $1))" "$total" "$segments" "$2"
+}
+
+phase() {
+  [ "$plain" = 0 ] && [ "$quiet" = 0 ] || return 0
+  if [ "$live" = 1 ]; then
+    after_install="Set up the runtime"
+    if [ "$runtime" = 0 ]; then after_install="Finish CLI setup"; fi
+    case "$1" in
+      1) scene wake "Finding a signed release" "Who's there?" "$(scene_track 1 Release)" "Download the CLI" ;;
+      2) scene fetch "Downloading the CLI" "Handle with paws." "$(scene_track 2 Download)" "Verify the CLI" ;;
+      3) scene build "Installing kenl" "A little room to run." "$(scene_track 3 Install)" "$after_install" ;;
+      4) scene roof "Setting up the runtime" "Putting the roof on." "$(scene_track 4 Runtime)" "Finish setup" ;;
+    esac
+    return 0
+  fi
+  current_phase=$1
+  set -- Release Download Install
+  if [ "$runtime" = 1 ] && [ "$fleet" = 0 ]; then set -- "$@" Runtime; fi
+  trail="" index=1
+  for title do
+    if [ "$index" -lt "$current_phase" ]; then tile="${OKC}++$R"
+    elif [ "$index" = "$current_phase" ]; then
+      tile="${SPK}>>$R"
+      if [ "$art" = 1 ]; then tile="$(fgc 255 255 255 231 97)$(bgc 216 38 28 160 31)oo$R"; fi
+      active=$title
+    else tile="${DIM}..$R"
+    fi
+    trail="$trail$tile "
+    index=$((index + 1))
+  done
+  if [ "$cols" -lt 36 ]; then trail=""; fi
+  out "  $trail$SPK$current_phase/$#$R  $B$active$R"
+}
+
 usage() {
   cat >&2 <<'USAGE'
 usage: install.sh [--version V] [--channel C] [--base URL] [--dir DIR] [--no-runtime] [--fleet [--systemd]]
@@ -725,6 +902,11 @@ usage: install.sh [--version V] [--channel C] [--base URL] [--dir DIR] [--no-run
   --base URL    download base (KENL_DOWNLOAD_BASE)
   --dir DIR     install directory (KENL_INSTALL_DIR; default ~/.local/bin)
   --no-runtime  skip `kenl setup` (KENL_NO_RUNTIME=1)
+  --uninstall   preview CLI removal from the install directory
+  --apply       perform the previewed removal (only with --uninstall)
+  --details     show individual checks instead of the live scene
+  --tour        offer a first-run menu on an interactive terminal
+  --preview     play the installer and goodbye offline without changing anything
   --fleet       install kenl-fleet, the fleet server (Linux)
   --systemd     with --fleet: the example systemd unit too
   --quiet       errors and what needs you only (KENL_QUIET=1)
@@ -750,6 +932,7 @@ main() {
   quiet=0
   case "${KENL_QUIET:-}" in ''|0|false) ;; *) quiet=1 ;; esac
   no_motion=0
+  uninstall=0 apply=0 live=0 guide=0 details=0 preview=0
   tmp="" cursor=0 plain=1 color=0 SPK="" R="" B="" ERRC="" bg_pid=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -762,6 +945,11 @@ main() {
       --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir=$2; shift 2 ;;
       --dir=*) dir=${1#*=}; shift ;;
       --no-runtime) runtime=0; shift ;;
+      --uninstall) uninstall=1; shift ;;
+      --apply) apply=1; shift ;;
+      --details) details=1; shift ;;
+      --tour) guide=1; shift ;;
+      --preview) preview=1; shift ;;
       --fleet) fleet=1; shift ;;
       --systemd) systemd=1; shift ;;
       -q|--quiet) quiet=1; shift ;;
@@ -771,11 +959,63 @@ main() {
     esac
   done
   ui_init
+  if [ "$preview" = 1 ]; then
+    scene_start "PREVIEW"
+    if [ "$live" = 0 ]; then
+      say "Preview needs animation, color and a terminal at least 70 x 10. No changes made."
+      return 0
+    fi
+    runtime=1
+    phase 1
+    scene_hold 12
+    step "signed release" SEALED
+    phase 2
+    scene_hold 26
+    scene_check
+    scene_hold 8
+    step "verified" "SNIFF TEST OK"
+    phase 3
+    scene_hold 9
+    step "installed" "MOVED IN"
+    phase 4
+    scene_hold 10
+    seal="KENNEL BUILT"
+    scene home "Welcome home." "" "$(scene_track 5 Done)" "kenl doctor"
+    scene_hold 15
+    seal=""
+    scene pack "Packing the CLI" "Keeping your data." "UNINSTALL"
+    scene bye "CLI removed" "See you around." "UNINSTALL"
+    scene_end 9
+    say "Preview complete. No changes made."
+    return 0
+  fi
   [ "$systemd" = 0 ] || [ "$fleet" = 1 ] || die "--systemd goes with --fleet"
   if [ -z "$dir" ]; then
     # The fleet server as root goes where the unit expects it (ProtectHome hides /root).
     if [ "$fleet" = 1 ] && [ "$(id -u)" = 0 ]; then dir=/usr/local/bin; else dir="$HOME/.local/bin"; fi
   fi
+  if [ "$uninstall" = 1 ]; then
+    [ "$fleet" = 0 ] || die "fleet has a separate service; see docs/install.md#uninstall"
+    target="$dir/kenl"
+    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+    if [ -L "$target" ]; then die "refusing a symbolic link: $target"; fi
+    if [ ! -e "$target" ]; then say "already absent: $target"; return 0; fi
+    [ -f "$target" ] || die "expected a file: $target"
+    if [ "$apply" = 0 ]; then
+      out "  Preview  remove $target"
+      out "  Review kenl session ls first. Repeat with --uninstall --apply to remove the CLI."
+    else
+      scene_start "uninstall"
+      scene pack "Packing the CLI" "Keeping your data."
+      rm "$target" || die "cannot remove $target"
+      scene bye "CLI removed" "See you around."
+      scene_end 9
+      step "removed kenl" "MOVED OUT" good from "$(tilde "$dir")"
+    fi
+    say "Keeping the runtime, sessions, configuration and credentials."
+    return 0
+  fi
+  [ "$apply" = 0 ] || die "--apply requires --uninstall"
   base="${base%/}"
   version="${version#v}"
 
@@ -829,7 +1069,9 @@ main() {
   trap 'cleanup' EXIT
   trap 'cleanup; exit 130' INT TERM
 
-  opening
+  scene_start "$plat"
+  if [ "$live" = 0 ]; then opening; fi
+  phase 1
 
   # The release key. TEST ONLY: KENL_INSTALL_TEST_PUBLIC_KEY (a PEM file) replaces it, and only
   # for a base on this machine (http://127.0.0.1 or localhost), never for a real download.
@@ -887,6 +1129,11 @@ main() {
   step "release $version" "SEALED" good from "$(host_of "$base")" signature "ok ($verifier)"
 
   # 2. The binary, its checksum and its version.
+  missing_runtime=0
+  if [ "$fleet" = 0 ] && [ "$runtime" = 1 ] && [ -z "$(listed "kenl-runtime-$version-$plat.tar")" ]; then
+    missing_runtime=1 runtime=0
+  fi
+  phase 2
   bin=$(file_of "$version")
   [ -n "$(listed "$bin")" ] || die "release $version has no $what for $plat" "$arrow build from source: docs/first-session.md"
   download_checked "$bin" "$tmp/$what" "$what $version"
@@ -901,10 +1148,13 @@ main() {
   step "asked its name" "NAME CHECKS OUT" good says "$what $version"
 
   # 3. Install.
+  phase 3
   install_file "$tmp/$what" "$what"
+  if [ "$live" = 1 ]; then scene_hold 7; fi
   case ":$PATH:" in
     *":$dir:"*) ;;
-    *) fact PATH "not set"
+    *) painted=0
+       fact PATH "not set"
        out "        $CMDC$arrow export PATH=\"$dir:\$PATH\"$R" ;;
   esac
 
@@ -920,28 +1170,44 @@ main() {
 
   # 4. The runtime: kenl setup downloads, verifies and installs the bundle of this version.
   first="kenl doctor"
-  if [ "$runtime" = 0 ]; then
-    first="kenl setup"
-  elif [ -z "$(listed "kenl-runtime-$version-$plat.tar")" ]; then
+  built=0
+  if [ "$missing_runtime" = 1 ]; then
+    painted=0
     say "release $version has no microVM runtime for $plat"
+  elif [ "$runtime" = 0 ]; then
+    first="kenl setup"
   else
+    phase 4
     step "kenl setup" "BUILDING THE KENNEL" info
+    if [ "$live" = 1 ]; then scene_hold 7; painted=0; fi
     if [ "$quiet" = 1 ]; then export KENL_QUIET=1; fi
     if [ "$no_motion" = 1 ]; then export KENL_ANIMATE=0; fi
     if ! KENL_CHANNEL="$setup_channel" KENL_RELEASES_URL="$base" "$dir/kenl" setup --yes; then
       die "kenl is installed; the microVM runtime isn't" "$arrow kenl setup" "$arrow kenl doctor"
     fi
+    built=1
   fi
-  case "$plat" in
-    macos-*) gone="rm -rf $(tilde "$dir/kenl") ~/Library/Application\\ Support/kenl" ;;
-    *) gone="rm -rf $(tilde "$dir/kenl") ~/.cache/kenl ~/.local/share/kenl ~/.config/kenl" ;;
+  case "$0" in
+    *install.sh) gone="sh '$(printf '%s' "$0" | sed "s/'/'\\\\''/g")' --uninstall" ;;
+    *) gone="curl -fsSL https://kenl.io/install.sh | sh -s -- --uninstall" ;;
   esac
+  if [ "$dir" != "$HOME/.local/bin" ]; then gone="$gone --dir '$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")'"; fi
+  if [ "$live" = 1 ]; then
+    if [ "$built" = 1 ]; then seal="KENNEL BUILT"; else seal="CLI INSTALLED"; fi
+    scene home "Welcome home." "" "$(scene_track 5 Done)" "$first"
+    scene_end 7
+    fact home "$(tilde "$dir/kenl")"
+    fact uninstall "$gone"
+    tour
+    return 0
+  fi
   if [ "$art" = 1 ] && [ "$cols" -ge 74 ] && [ "$quiet" = 0 ]; then
     out ""
     draw pic_home 29 "$(printf '\n%s\n%s\n\n%s\n\n%s\n%s\n' "$(stamp good 'KENNEL BUILT')" \
       "${DIM}kenl $version $mid $plat$R" "${DIM}home$R  $(tilde "$dir/kenl")" \
       "$CMDC$arrow $first$R" "$CMDC$arrow kenl claude$R")"
     out "  ${DIM}uninstall$R  $gone"
+    tour
     return 0
   fi
   if [ "$plain" = 0 ] && [ "$quiet" = 0 ]; then
@@ -951,6 +1217,7 @@ main() {
   next "$first"
   [ "$first" = "kenl doctor" ] || next "kenl doctor"
   fact uninstall "$gone"
+  tour
 }
 
 # --systemd: the example unit of the release, its ExecStart pointed at this kenl-fleet.
